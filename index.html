@@ -427,6 +427,7 @@ footer a:hover{color:var(--green)}
       <div class="panel-head"><span class="panel-title">Contrast Check</span></div>
       <div class="panel-body">
         <div class="contrast-grid" id="contrast-grid"></div>
+        <div id="game-readiness" style="margin-top:8px"></div>
       </div>
     </div>
 
@@ -954,26 +955,30 @@ function genPalette(type){
   const minRequired=isHC?0.12:(cvdType==='none'?0.12:0.18);
   const minCR=parseFloat((document.getElementById('contrast-slider')||{}).value||0);
   const needsCR=minCR>0;
-  const needsValidation=isHC||cvdType!=='none'||needsCR;
   let best=null,bestScore=-1;
-  for(let attempt=0;attempt<(needsValidation?30:1);attempt++){
+  for(let attempt=0;attempt<30;attempt++){
     const pal=genPaletteRaw(type,cvdType);
-    if(!needsValidation)return pal;
+    const snapped=encode(pal).snappedColors;
     let dist;
     if(isHC) dist=hcScore(pal);
     else if(cvdType!=='none') dist=cvdMinDist(pal,cvdType);
     else dist=minRequired;
-    let crOk=true;
-    if(needsCR){
-      const snapped=encode(pal).snappedColors;
-      const cr=contrastRatio(snapped[0],snapped[3]);
-      if(cr<minCR) crOk=false;
-      const score=dist+(cr/21);
-      if(score>bestScore){bestScore=score;best=pal}
-    } else {
+    if(dist<minRequired){
       if(dist>bestScore){bestScore=dist;best=pal}
+      continue;
     }
-    if(dist>=minRequired&&crOk)return pal;
+    if(needsCR){
+      const cr=contrastRatio(snapped[0],snapped[3]);
+      if(cr<minCR){
+        const score=dist+(cr/21);
+        if(score>bestScore){bestScore=score;best=pal}
+        continue;
+      }
+    }
+    const gr=gameReadiness(snapped);
+    const combined=dist+gr.score/200;
+    if(combined>bestScore){bestScore=combined;best=pal}
+    if(gr.score>=70)return pal;
   }
   return best;
 }
@@ -1444,16 +1449,58 @@ function oklabDist(h1,h2){
   const[L2,a2,bv2]=rgbToOklab(r2,g2,b2);
   return Math.sqrt((L1-L2)**2+(a1-a2)**2+(bv1-bv2)**2);
 }
+function hkPerceivedL(hex){
+  const[L,C,H]=hexToOklch(hex);
+  if(C<0.01)return L;
+  const hRad=H*Math.PI/180;
+  const kHK=0.1163*Math.abs(Math.sin((hRad-49.26*Math.PI/180)/2))+0.0872;
+  return L+kHK*C;
+}
+function spatialFreqContrast(h1,h2){
+  const pL1=hkPerceivedL(h1),pL2=hkPerceivedL(h2);
+  const gap=Math.abs(pL1-pL2);
+  return gap;
+}
+function gameReadiness(colors){
+  const pL=colors.map(hkPerceivedL);
+  let score=0;
+  const bgL=pL[0],lightL=pL[1],darkL=pL[2],objL=pL[3];
+  if(bgL>lightL&&lightL>darkL&&darkL>objL) score+=25;
+  else return{score:0,issues:['Lightness order broken — colors not properly ranked by perceived brightness']};
+  const issues=[];
+  const adjGaps=[[0,1,'BG→Light'],[1,2,'Light→Dark'],[2,3,'Dark→OBJ']];
+  const ADJ_GOOD=0.15,ADJ_OK=0.10;
+  adjGaps.forEach(([a,b,name])=>{
+    const gap=pL[a]-pL[b];
+    if(gap>=ADJ_GOOD) score+=15;
+    else if(gap>=ADJ_OK) score+=10;
+    else{score+=3;issues.push(`${name} gap too small (${gap.toFixed(2)}) — fine detail like 1px outlines may be hard to see`)}
+  });
+  const objVsAll=[[1,3,'Light'],[2,3,'Dark']];
+  objVsAll.forEach(([a,b,name])=>{
+    const cr=contrastRatio(colors[a],colors[b]);
+    if(cr>=3) score+=10;
+    else if(cr>=2) score+=5;
+    else{score+=0;issues.push(`OBJ outlines on ${name} fill only ${cr.toFixed(1)}:1 — sprites may lack definition`)}
+  });
+  return{score:Math.min(100,score),issues};
+}
 function updateContrast(colors){
   const grid=document.getElementById('contrast-grid');
   const cvdType=((document.getElementById('cvd-select')||{}).value)||'none';
   const hasCvd=cvdType!=='none';
-  const pairs=[[0,1,'BG/Light'],[1,2,'Light/Dark'],[2,3,'Dark/OBJ'],[0,3,'BG/OBJ']];
-  grid.innerHTML=pairs.map(([a,b,label])=>{
+  const pairs=[[0,1,'BG/Light',true],[1,2,'Light/Dark',true],[2,3,'Dark/OBJ',true],[0,3,'BG/OBJ',false]];
+  grid.innerHTML=pairs.map(([a,b,label,isAdj])=>{
     const wcag=contrastRatio(colors[a],colors[b]);
     const dE=oklabDist(colors[a],colors[b]);
+    const sfGap=spatialFreqContrast(colors[a],colors[b]);
     let cvdInfo='';
-    let cls=a===0&&b===3?(wcag>=4.5?'pass':wcag>=3?'warn':'fail'):(dE>=0.25?'pass':dE>=0.15?'warn':'fail');
+    let cls;
+    if(isAdj){
+      cls=sfGap>=0.15?'pass':sfGap>=0.10?'warn':'fail';
+    } else {
+      cls=wcag>=4.5?'pass':wcag>=3?'warn':'fail';
+    }
     if(hasCvd){
       const simA=simulateCvdHex(colors[a],cvdType);
       const simB=simulateCvdHex(colors[b],cvdType);
@@ -1461,13 +1508,26 @@ function updateContrast(colors){
       cls=cvdDE>=0.25?'pass':cvdDE>=0.15?'warn':'fail';
       cvdInfo=`<div class="label" style="margin-top:1px;color:var(--amber)">${cvdType.slice(0,4)}. \u0394E ${cvdDE.toFixed(2)}</div>`;
     }
+    const hkLabel=isAdj?`H-K \u0394L ${sfGap.toFixed(2)}`:`\u0394E ${dE.toFixed(2)}`;
     return`<div class="contrast-pair ${cls}">
       <div class="ratio">${wcag.toFixed(1)}:1</div>
       <div class="label">${label}</div>
-      <div class="label" style="margin-top:1px;opacity:0.6">\u0394E ${dE.toFixed(2)}</div>
+      <div class="label" style="margin-top:1px;opacity:0.6">${hkLabel}</div>
       ${cvdInfo}
     </div>`;
   }).join('');
+  const gr=gameReadiness(colors);
+  const grEl=document.getElementById('game-readiness');
+  if(grEl){
+    const barColor=gr.score>=75?'var(--green)':gr.score>=50?'var(--amber)':'var(--red)';
+    const grade=gr.score>=85?'Excellent':gr.score>=70?'Good':gr.score>=50?'Fair':'Poor';
+    grEl.innerHTML=`<div style="display:flex;align-items:center;gap:8px;margin-bottom:${gr.issues.length?4:0}px">
+      <div style="flex:1;height:6px;background:var(--bg);border-radius:3px;overflow:hidden">
+        <div style="width:${gr.score}%;height:100%;background:${barColor};border-radius:3px;transition:width 0.3s"></div>
+      </div>
+      <span style="font-size:12px;font-weight:600;color:${barColor}">${gr.score} — ${grade}</span>
+    </div>${gr.issues.map(i=>`<div style="font-size:10px;color:var(--text-muted);line-height:1.3;margin-top:2px">\u26a0 ${i}</div>`).join('')}`;
+  }
 }
 function rgb15bit(hex){
   const[r,g,b]=hR(hex);
@@ -1614,6 +1674,7 @@ document.addEventListener('DOMContentLoaded',()=>{
   document.getElementById('contrast-slider').addEventListener('input',e=>{
     const v=parseFloat(e.target.value);
     document.getElementById('contrast-val').textContent=v===0?'Off':v.toFixed(1)+':1';
+    updateDisplay(genPalette(document.getElementById('harmony-select').value));
   });
   document.querySelectorAll('.swatch input[type="color"]').forEach(inp=>{
     inp.addEventListener('input',()=>{
